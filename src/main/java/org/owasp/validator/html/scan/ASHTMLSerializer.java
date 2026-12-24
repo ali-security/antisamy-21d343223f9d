@@ -67,4 +67,19 @@ public class ASHTMLSerializer extends org.apache.xml.serialize.HTMLSerializer {
 			_printer.flush();
 	}
 
+	/**
+	 * URI attribute values (e.g. href, src) are printed escaped like any other attribute
+	 * value. Otherwise characters like '&amp;' are written raw and a browser could decode
+	 * something like "javascript&amp;#00058" into a "javascript:" URI that was never
+	 * validated against the policy.
+	 */
+	protected String escapeURI(String uri) {
+		try {
+			printEscaped(uri);
+		} catch (IOException e) {
+			// escapeURI() can't throw an IOException, the underlying printer keeps
+			// track of the failure itself.
+		}
+		return "";
+	}
 }

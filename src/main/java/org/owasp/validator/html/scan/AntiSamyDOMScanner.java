@@ -68,6 +68,12 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
             Pattern.compile("[\\u0000-\\u001F\\uD800-\\uDFFF\\uFFFE-\\uFFFF&&[^\\u0009\\u000A\\u000D]]");
     private static final Pattern conditionalDirectives =
             Pattern.compile("<?!?\\[\\s*(?:end)?if[^]]*\\]>?");
+    /*
+     * Comment content that browsers would take as the end of the comment
+     * (e.g. "--!>"), although the HTML parser did not.
+     */
+    private static final Pattern commentEndings =
+            Pattern.compile("^-?>|--!?>");
 
     private static final Queue<CachedItem> cachedItems = new ConcurrentLinkedQueue<CachedItem>();
 
@@ -211,6 +217,7 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
 
         parser.setFeature("http://cyberneko.org/html/features/scanner/style/strip-cdata-delims", false);
         parser.setFeature("http://cyberneko.org/html/features/scanner/cdata-sections", true);
+        parser.setFeature("http://cyberneko.org/html/features/parse-noscript-content", false);
 
         try {
             parser.setFeature("http://cyberneko.org/html/features/enforce-strict-attribute-names", true);
@@ -401,12 +408,25 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
 
         try {
 
-            Node firstChild = ele.getFirstChild();
-            if (firstChild != null) {
+            int childNodesCount = ele.getChildNodes().getLength();
+            if (childNodesCount > 0) {
 
-                String toScan = firstChild.getNodeValue();
+                /*
+                 * HTML tags may be smuggled into a style tag after parsing the
+                 * input. All the content of the style tag is treated as text
+                 * and scanned as CSS, not only its first child node.
+                 */
+                StringBuilder toScan = new StringBuilder();
 
-                CleanResults cr = styleScanner.scanStyleSheet(toScan, policy.getMaxInputSize());
+                for (int i = 0; i < ele.getChildNodes().getLength(); i++) {
+                    Node childNode = ele.getChildNodes().item(i);
+                    if (toScan.length() > 0) {
+                        toScan.append("\n");
+                    }
+                    toScan.append(childNode.getTextContent());
+                }
+
+                CleanResults cr = styleScanner.scanStyleSheet(toScan.toString(), policy.getMaxInputSize());
 
                 errorMessages.addAll(cr.getErrorMessages());
 
@@ -418,16 +438,29 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
                  * break all CSS. To prevent that, we have this check.
                  */
 
-                final String cleanHTML = cr.getCleanHTML();
+                String cleanHTML = cr.getCleanHTML();
+                cleanHTML = cleanHTML == null || cleanHTML.equals("") ? "/* */" : cleanHTML;
 
-                if (cleanHTML == null || cleanHTML.equals("")) {
-
-                    firstChild.setNodeValue("/* */");
-
-                } else {
-
+                /*
+                 * First node present may not be Text and setNodeValue will not work.
+                 * If not a Text node, create one at the beginning before removal of the rest, if any.
+                 */
+                Node firstChild = ele.getFirstChild();
+                if (firstChild instanceof Text) {
                     firstChild.setNodeValue(cleanHTML);
+                } else {
+                    ele.insertBefore(document.createTextNode(cleanHTML), firstChild);
+                    childNodesCount++;
+                }
 
+                /*
+                 * Remove every other node after cleaning CSS, there will
+                 * be only one node in the end, as it always should have.
+                 * Starting from the end due to list updating on the fly.
+                 */
+                for (int i = childNodesCount - 1; i >= 1; i--) {
+                    Node childNode = ele.getChildNodes().item(i);
+                    ele.removeChild(childNode);
                 }
 
             }
@@ -697,16 +730,40 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
     }
 
     private void processCommentNode(Node node) {
-        if (!policy.isPreserveComments()) {
+        if (!policy.isPreserveComments() || isInRawTextElement(node)) {
             node.getParentNode().removeChild(node);
         } else {
             String value = ((Comment) node).getData();
             // Strip conditional directives regardless of the
             // PRESERVE_COMMENTS setting.
             if (value != null) {
-                ((Comment) node).setData(conditionalDirectives.matcher(value).replaceAll(""));
+                value = conditionalDirectives.matcher(value).replaceAll("");
+                /*
+                 * If a browser would end the comment before the parser did, the
+                 * rest of its content would be interpreted as markup (mutation
+                 * XSS), so the comment can't be preserved.
+                 */
+                if (commentEndings.matcher(value).find()) {
+                    node.getParentNode().removeChild(node);
+                } else {
+                    ((Comment) node).setData(value);
+                }
             }
         }
+    }
+
+    /*
+     * Browsers parse the content of some elements (e.g. textarea, xmp, noscript)
+     * as raw text, so a comment nested in them would not be a comment for the
+     * browser and its content could be interpreted as markup (mutation XSS).
+     */
+    private boolean isInRawTextElement(Node node) {
+        for (Node parent = node.getParentNode(); parent instanceof Element; parent = parent.getParentNode()) {
+            if (Constants.rawTextElements.contains(parent.getNodeName().toLowerCase())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean removeDisallowedEmpty(Node node){
